@@ -1,153 +1,125 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends
 from pydantic import BaseModel, HttpUrl
 from typing import Optional, List
 import logging
-from .parser import WebsiteContactParser
-import asyncio
+from sqlalchemy.orm import Session
 import os
 from dotenv import load_dotenv
 
-# Загрузка .env конфигурации
+from .tasks import parse_website_task
+from .models import ParseTask, engine, SessionLocal, create_tables
+
 load_dotenv()
 
-# Настройка логирования
-logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'))
-logger = logging.getLogger(__name__)
+# Создание таблиц при запуске
+create_tables()
 
-# Инициализация FastAPI приложения
 app = FastAPI(
     title="Website Contact Parser API",
-    description="Асинхронный API для парсинга контактов с веб-сайтов",
-    version="1.0.0"
+    description="Production-ready API с Celery, PostgreSQL и Docker",
+    version="2.0.0",
+    docs_url="/docs",
+    redoc_url="/redoc"
 )
 
 
-# Pydantic модель для входных данных
-class ParseRequest(BaseModel):
-    start_url: HttpUrl  # Валидация URL
-    max_pages: Optional[int] = int(os.getenv('MAX_PAGES_TO_CRAWL', 50))
-
-
-# Pydantic модель для ответа
-class ParseResponse(BaseModel):
-    url: str
-    emails: List[str] = []
-    phones: List[str] = []
-    pages_processed: int
-    status: str
-
-
-# Глобальный словарь для хранения статуса задач (вместо БД)
-tasks_db = {}
-
-
-# Функция для синхронного парсинга в отдельном потоке
-def run_parser_sync(task_id: str, start_url: str, max_pages: int):
+# Dependency для получения сессии БД
+def get_db():
+    db = SessionLocal()
     try:
-        parser = WebsiteContactParser(max_pages=max_pages)
-        result = parser.parse(start_url)
-        tasks_db[task_id] = {
-            "status": "completed",
-            "result": {
-                "url": start_url,
-                "emails": result.get("emails", []),
-                "phones": result.get("phones", []),
-                "pages_processed": len(parser.visited_urls)
-            }
-        }
-    except Exception as e:
-        logger.error(f"Task {task_id} failed: {e}")
-        tasks_db[task_id] = {"status": "failed", "error": str(e)}
+        yield db
+    finally:
+        db.close()
 
 
-# Асинхронный эндпоинт для запуска парсинга
-@app.post("/parse", response_model=dict, summary="Запустить парсинг сайта")
-async def parse_website(
-        request: ParseRequest,
-        background_tasks: BackgroundTasks
+class ParseRequest(BaseModel):
+    start_url: HttpUrl
+    max_pages: Optional[int] = 50
+
+
+class TaskResponse(BaseModel):
+    task_id: str
+    status: str
+    message: str
+    check_status: str
+    get_result: str
+
+
+@app.post("/parse", response_model=TaskResponse)
+async def parse_website(request: ParseRequest, db: Session = Depends(get_db)):
+    """Запуск парсинга через Celery"""
+    # Создаем запись в БД
+    task_record = ParseTask(
+        start_url=str(request.start_url),
+        status="pending"
+    )
+    db.add(task_record)
+    db.commit()
+    db.refresh(task_record)
+
+    # Запускаем Celery задачу
+    celery_task = parse_website_task.delay(
+        start_url=str(request.start_url),
+        max_pages=request.max_pages
+    )
+
+    # Обновляем task_id
+    task_record.task_id = celery_task.id
+    db.commit()
+
+    return TaskResponse(
+        task_id=celery_task.id,
+        status="accepted",
+        message="Задача парсинга поставлена в очередь",
+        check_status=f"/tasks/{celery_task.id}/status",
+        get_result=f"/tasks/{celery_task.id}"
+    )
+
+
+@app.get("/tasks/{task_id}")
+async def get_task_result(task_id: str, db: Session = Depends(get_db)):
+    """Получение результата задачи"""
+    task = db.query(ParseTask).filter(ParseTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Задача не найдена")
+
+    return task.to_dict()
+
+
+@app.get("/tasks/{task_id}/status")
+async def get_task_status(task_id: str, db: Session = Depends(get_db)):
+    """Статус задачи"""
+    task = db.query(ParseTask).filter(ParseTask.task_id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Задача не найдена")
+
+    return {"task_id": task_id, "status": task.status}
+
+
+@app.get("/tasks")
+async def list_tasks(
+        skip: int = 0,
+        limit: int = 100,
+        db: Session = Depends(get_db)
 ):
-    """
-    Запускает асинхронный парсинг контактов с указанного сайта.
+    """Список всех задач"""
+    tasks = db.query(ParseTask).order_by(ParseTask.created_at.desc()).offset(skip).limit(limit).all()
+    return [task.to_dict() for task in tasks]
 
-    - **start_url**: стартовый URL (обязательный)
-    - **max_pages**: максимальное количество страниц для обработки (опционально)
-    """
-    task_id = f"task_{len(tasks_db) + 1}_{asyncio.current_task().get_name()}"
 
-    # Сохраняем статус задачи
-    tasks_db[task_id] = {"status": "processing", "start_url": str(request.start_url)}
-
-    # Запускаем синхронный парсинг в фоновой задаче
-    background_tasks.add_task(
-        run_parser_sync,
-        task_id,
-        str(request.start_url),
-        request.max_pages
-    )
+@app.get("/health")
+async def health_check(db: Session = Depends(get_db)):
+    """Проверка здоровья всех компонентов"""
+    try:
+        # Проверка БД
+        db.execute("SELECT 1")
+        db_status = "healthy"
+    except Exception as e:
+        db_status = f"unhealthy: {str(e)}"
 
     return {
-        "task_id": task_id,
-        "status": "accepted",
-        "message": "Парсинг запущен в фоновом режиме",
-        "check_status": f"/tasks/{task_id}/status",
-        "get_result": f"/tasks/{task_id}/result"
-    }
-
-
-# Эндпоинт для проверки статуса задачи
-@app.get("/tasks/{task_id}/status", summary="Проверить статус задачи")
-async def get_task_status(task_id: str):
-    """Возвращает текущий статус задачи парсинга."""
-    task = tasks_db.get(task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="Задача не найдена")
-
-    return {
-        "task_id": task_id,
-        "status": task["status"],
-        "start_url": task.get("start_url")
-    }
-
-
-# Эндпоинт для получения результата
-@app.get("/tasks/{task_id}/result", response_model=ParseResponse, summary="Получить результат")
-async def get_task_result(task_id: str):
-    """Возвращает результаты завершённой задачи парсинга."""
-    task = tasks_db.get(task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="Задача не найдена")
-
-    if task["status"] == "processing":
-        raise HTTPException(status_code=425, detail="Задача ещё выполняется")
-
-    if task["status"] == "failed":
-        raise HTTPException(
-            status_code=500,
-            detail=f"Задача завершилась с ошибкой: {task.get('error')}"
-        )
-
-    result = task["result"]
-    return ParseResponse(
-        url=result["url"],
-        emails=result["emails"],
-        phones=result["phones"],
-        pages_processed=result["pages_processed"],
-        status="success"
-    )
-
-
-# Health check эндпоинт
-@app.get("/health", summary="Проверка здоровья API")
-async def health_check():
-    """Проверяет, что API работает корректно."""
-    return {"status": "healthy", "service": "contact-parser-api"}
-
-
-@app.get("/")
-async def root():
-    """Корневой эндпоинт с ссылкой на документацию."""
-    return {
-        "message": "Website Contact Parser API",
-        "docs": "/docs",
-        "redoc": "/redoc"
+        "api": "healthy",
+        "database": db_status,
+        "celery": "check_flower",  # Нужна проверка через Flower
+        "redis": "assumed_healthy"  # В production добавить проверку
     }
