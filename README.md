@@ -27,6 +27,7 @@ print(result)
 ```
 
 ## Тестирование
+
 ### Установка основных пакетов (модулей)
 из корня проекта
 ```bash
@@ -49,3 +50,16 @@ python -m pytest tests/test_parser.py -v
 ```bash
 python -m pytest tests/test_extractors.py -v
 ```
+## Использование API
+После запуска откройте в браузере:
+
+- Swagger UI (интерактивная документация): http://127.0.0.1:8000/docs
+- ReDoc (альтернативная документация): http://127.0.0.1:8000/redoc
+
+### Пример работы с API через Swagger:
+
+- В Swagger UI найдите эндпоинт POST /parse
+- Нажмите "Try it out"
+- В поле start_url введите https://example.com
+- Нажмите "Execute"
+- API вернёт task_id — используйте его для проверки статуса и получения результатов
