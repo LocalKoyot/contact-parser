@@ -7,8 +7,11 @@
 ```bash
 pip install -r requirements.txt
 ```
-### Запуск парсера
+### Запуск парсера через командную строку
+Использование: python main.py <start_url>
 
+
+Пример:
 ```bash
 python main.py https://example.com
 ```
@@ -18,6 +21,31 @@ python main.py https://example.com
 from src.parser import WebsiteContactParser
 
 parser = WebsiteContactParser()
-result = parser.parse("https://example.com")
+start_url = "https://example.com"
+result = parser.parse(start_url)
 print(result)
+```
+
+## Тестирование
+### Установка основных пакетов (модулей)
+из корня проекта
+```bash
+pip install -e .
+```
+теперь можно запускать тесты из любой директории проекта - классы любого пакета будут доступны во всех других пакетах
+### Установка зависимостей (Pytest)
+```bash
+pip install -r requirements-dev.txt
+```
+### Запуск тестов
+```bash
+python -m pytest tests/
+```
+### Запуск теста парсера
+```bash
+python -m pytest tests/test_parser.py -v
+```
+### Запуск теста извлечения email и телефонов из текста
+```bash
+python -m pytest tests/test_extractors.py -v
 ```

@@ -1,6 +1,7 @@
 from urllib.parse import urlparse
 import re
 
+
 def validate_url(url: str) -> bool:
     """Проверяет корректность URL"""
     try:
@@ -8,6 +9,7 @@ def validate_url(url: str) -> bool:
         return all([result.scheme in ['http', 'https'], result.netloc])
     except:
         return False
+
 
 def is_same_domain(url: str, base_domain: str) -> bool:
     """Проверяет, принадлежит ли URL тому же домену"""
