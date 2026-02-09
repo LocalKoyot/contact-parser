@@ -1,13 +1,12 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends
+from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel, HttpUrl
 from typing import Optional, List
-import logging
 from sqlalchemy.orm import Session
 import os
 from dotenv import load_dotenv
-
 from .tasks import parse_website_task
-from .models import ParseTask, engine, SessionLocal, create_tables
+from .models import ParseTask, SessionLocal, create_tables
+from .parser import WebsiteContactParser, logger
 
 load_dotenv()
 
@@ -37,12 +36,51 @@ class ParseRequest(BaseModel):
     max_pages: Optional[int] = 50
 
 
+class TZParseResponse(BaseModel):
+    """Модель ответа ТОЧНО соответствующая тестовому заданию"""
+    url: str
+    emails: List[str] = []
+    phones: List[str] = []
+
+
 class TaskResponse(BaseModel):
     task_id: str
     status: str
     message: str
     check_status: str
     get_result: str
+
+
+@app.post("/parse-sync/", response_model=TZParseResponse, summary="Синхронный парсинг (соответствует ТЗ)")
+async def parse_website_sync(request: ParseRequest) -> TZParseResponse:
+    """
+    СИНХРОННЫЙ парсинг сайта. ТОЧНО соответствует тестовому заданию.
+    - Принимает start_url
+    - Синхронно обходит сайт
+    - Возвращает объект ровно в формате ТЗ: {"url": str, "emails": list[str], "phones": list[str]}
+    - Ничего лишнего, только указанные поля
+    """
+    try:
+        # Создаем парсер с настройками из .env
+        parser = WebsiteContactParser(
+            max_pages=request.max_pages,
+            request_delay=float(os.getenv('REQUEST_DELAY', 0.5)),
+            timeout=int(os.getenv('REQUEST_TIMEOUT', 15))
+        )
+
+        # Синхронный запуск парсера
+        result = parser.parse(str(request.start_url))
+
+        # Возвращаем ТОЧНО в формате ТЗ
+        return TZParseResponse(
+            url=result["url"],
+            emails=result["emails"],
+            phones=result["phones"]
+        )
+
+    except Exception as e:
+        logger.error(f"Sync parsing failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/parse", response_model=TaskResponse)
